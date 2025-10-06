@@ -16,15 +16,27 @@ try {
 
 const GAME_DATA_DIR = path.join(__dirname, '..', 'game_data');
 
-const STATIC_SHOPKEEPERS = [
-  { x: -80, y: 81, z: -38 },
-  { x: -80, y: 81, z: 26 },
-  { x: -26, y: 81, z: -80 },
-  { x: 38, y: 81, z: -80 },
-  { x: 80, y: 81, z: -26 },
-  { x: 80, y: 81, z: 38 },
-  { x: 26, y: 81, z: 80 }
-];
+function getShopkeeperLocations(mapName) {
+  if (!mapName) return [];
+
+  const sanitizedMap = sanitizeMapName(mapName);
+  if (!sanitizedMap) return [];
+
+  try {
+    const shopkeepersPath = path.join(__dirname, '..', 'map_baselines', sanitizedMap, 'shopkeepers.json');
+    if (fs.existsSync(shopkeepersPath)) {
+      const data = JSON.parse(fs.readFileSync(shopkeepersPath, 'utf8'));
+      if (Array.isArray(data) && data.length > 0) {
+        return data;
+      }
+    }
+  } catch (e) {
+    console.log(`[BedwarsBot] Error loading shopkeeper locations for ${mapName}:`, e.message);
+  }
+
+  return [];
+}
+
 const PROJECTILE_TYPES = new Set([
   'fireball',
   'small_fireball',
@@ -380,6 +392,31 @@ async function interactWithShopkeeper(bot, shopkeeperPos) {
     if (!bot || !bot._bw) return null;
 
     console.log('[BedwarsBot][Routine] Moving to shopkeeper...');
+
+    // Get shopkeeper locations based on current map if no specific position provided
+    if (!shopkeeperPos && bot._bw.locrawInfo && bot._bw.locrawInfo.map) {
+        const shopkeepers = getShopkeeperLocations(bot._bw.locrawInfo.map);
+        if (shopkeepers.length > 0) {
+            // Find closest shopkeeper
+            let minDist = Infinity;
+            let closest = null;
+            for (const pos of shopkeepers) {
+                const dist = bot.entity.position.distanceTo(new Vec3(pos.x, pos.y, pos.z));
+                if (dist < minDist) {
+                    minDist = dist;
+                    closest = pos;
+                }
+            }
+            if (closest) {
+                shopkeeperPos = new Vec3(closest.x, closest.y, closest.z);
+            }
+        }
+    }
+
+    if (!shopkeeperPos) {
+        console.log('[BedwarsBot][Routine] No shopkeeper positions available');
+        return null;
+    }
 
     // Scan for villagers while approaching
     let targetVillager = null;
