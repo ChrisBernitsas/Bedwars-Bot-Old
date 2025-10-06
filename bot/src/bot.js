@@ -16,25 +16,28 @@ try {
 
 const GAME_DATA_DIR = path.join(__dirname, '..', 'game_data');
 
-function getShopkeeperLocations(mapName) {
-  if (!mapName) return [];
+function getShopData(mapName) {
+  if (!mapName) return { item_shops: [], team_upgrades: [] };
 
   const sanitizedMap = sanitizeMapName(mapName);
-  if (!sanitizedMap) return [];
+  if (!sanitizedMap) return { item_shops: [], team_upgrades: [] };
 
   try {
-    const shopkeepersPath = path.join(__dirname, '..', 'map_baselines', sanitizedMap, 'shopkeepers.json');
-    if (fs.existsSync(shopkeepersPath)) {
-      const data = JSON.parse(fs.readFileSync(shopkeepersPath, 'utf8'));
-      if (Array.isArray(data) && data.length > 0) {
-        return data;
-      }
+    const shopsPath = path.join(__dirname, '..', 'map_baselines', sanitizedMap, 'shops.json');
+    if (fs.existsSync(shopsPath)) {
+      const data = JSON.parse(fs.readFileSync(shopsPath, 'utf8'));
+      return data;
     }
   } catch (e) {
-    console.log(`[BedwarsBot] Error loading shopkeeper locations for ${mapName}:`, e.message);
+    console.log(`[BedwarsBot] Error loading shop data for ${mapName}:`, e.message);
   }
 
-  return [];
+  return { item_shops: [], team_upgrades: [] };
+}
+
+function getShopkeeperLocations(mapName) {
+  const shopData = getShopData(mapName);
+  return shopData.item_shops.map(shop => shop.position);
 }
 
 const PROJECTILE_TYPES = new Set([
@@ -181,11 +184,10 @@ function closeLogStream(reason) {
 
 async function moveToTarget(bot, target, options = {}) {
     const {
-        tolerance = 1.5,
-        timeout = 15000,
-        sprint = true,
-        jump = true,
-        label = 'target'
+        tolerance = 1.0,  // Distance considered "close enough"
+        timeout = 5000,   // Timeout for pathfinding
+        sprint = true,    // Whether to sprint
+        label = 'target'  // Label for logging
     } = options;
 
     if (!bot.entity || !target) {
@@ -193,119 +195,74 @@ async function moveToTarget(bot, target, options = {}) {
         return false;
     }
 
-    const startPos = bot.entity.position.clone();
     const startTime = Date.now();
+    const targetVec = new Vec3(target.x, target.y, target.z);
 
-    console.log(`[BedwarsBot][Nav] Fast moving to ${label} at (${target.x.toFixed(1)}, ${target.y.toFixed(1)}, ${target.z.toFixed(1)})`);
-    console.log(`[BedwarsBot][Nav] Distance: ${startPos.distanceTo(new Vec3(target.x, target.y, target.z)).toFixed(1)} blocks`);
+    console.log(`[BedwarsBot][Nav] Moving to ${label} at (${target.x.toFixed(1)}, ${target.y.toFixed(1)}, ${target.z.toFixed(1)})`);
 
-    return new Promise((resolve, reject) => {
-        let lastDist = Infinity;
-        let stuckTicks = 0;
-        let jumpCooldown = 0;
+    // Configure movement for maximum responsiveness
+    const movements = new Movements(bot, bot._bw.mcData);
+    movements.canDig = false;
+    movements.allowParkour = true;
+    movements.dontCreateFlow = true;
+    movements.allowFreeMotion = true;
+    movements.allowSprinting = sprint;
+    movements.sprintCost = 0;
 
-        const moveInterval = setInterval(() => {
-            if (!bot.entity || !bot._bw) {
-                cleanup();
-                reject(new Error('Bot entity lost'));
-                return;
-            }
+    // Optimized movement settings
+    movements.blocksCantBreak = new Set([...Object.values(bot._bw.mcData.blocksByName).map(b => b.id)]);
+    movements.blocksToAvoid = new Set([bot._bw.mcData.blocksByName.glass.id]);
+    movements.canDig = false;
+    movements.scafoldingBlocks = [];
 
-            if (Date.now() - startTime > timeout) {
-                cleanup();
-                reject(new Error('Movement timeout'));
-                return;
-            }
+    // Speed and pathfinding settings
+    movements.maxDropDown = 4;
+    movements.yawSpeed = 2.5;       // Faster turning
+    movements.walkSpeed = 4.317;    // Maximum possible walk speed
+    movements.sprintSpeed = 5.612;  // Maximum possible sprint speed
+    movements.liquidCost = 999999;  // Avoid liquids completely
 
-            const currentPos = bot.entity.position;
-            const targetVec = new Vec3(target.x, target.y, target.z);
-            const dist = currentPos.distanceTo(targetVec);
+    // Configure pathfinder
+    bot.pathfinder.setMovements(movements);
+    bot.pathfinder.thinkTimeout = 150;    // Quick pathing decisions
+    bot.pathfinder.searchRadius = 16;     // Reasonable search radius
+    bot.pathfinder.tickTimeout = 40;      // Quick updates
+    bot.pathfinder.updatePathCooldown = 50; // Frequent path updates
 
-            if (dist <= tolerance) {
-                cleanup();
-                console.log(`[BedwarsBot][Nav] Reached ${label} in ${((Date.now() - startTime) / 1000).toFixed(1)}s`);
-                resolve(true);
-                return;
-            }
-
-            if (Math.abs(dist - lastDist) < 0.05) {
-                stuckTicks++;
-                if (stuckTicks > 40) {
-                    console.log(`[BedwarsBot][Nav] Stuck at ${dist.toFixed(1)} blocks from ${label}`);
-                    cleanup();
-                    if (dist <= tolerance + 2) {
-                        resolve(true);
-                    } else {
-                        reject(new Error(`Stuck ${dist.toFixed(1)} blocks away`));
-                    }
-                    return;
-                }
-            } else {
-                stuckTicks = 0;
-            }
-            lastDist = dist;
-
-            const direction = targetVec.minus(currentPos);
-            const horizontalDist = Math.sqrt(direction.x * direction.x + direction.z * direction.z);
-
-            const yaw = Math.atan2(-direction.x, -direction.z);
-            const pitch = Math.atan2(direction.y, horizontalDist);
-            bot.look(yaw, pitch);
-
-            bot.setControlState('forward', true);
-
-            if (sprint && horizontalDist > 0.5) {
-                bot.setControlState('sprint', true);
-            }
-
-            jumpCooldown--;
-            if (jump && bot.entity.onGround && jumpCooldown <= 0) {
-                bot.setControlState('jump', true);
-                jumpCooldown = 10;
-            } else if (!bot.entity.onGround) {
-                bot.setControlState('jump', false);
-            }
-
-        }, 50);
-
-        const cleanup = () => {
-            clearInterval(moveInterval);
+    return new Promise(async (resolve, reject) => {
+        const timeoutId = setTimeout(() => {
+            bot.pathfinder.stop();
             bot.clearControlStates();
-        };
-    });
-}
+            reject(new Error('Movement timeout'));
+        }, timeout);
 
-async function circleAroundPoint(bot, center, radius = 2, duration = 5000) {
-    if (!bot.entity) return;
+        try {
+            const goal = new pathfinderGoals.GoalNear(target.x, target.y, target.z, tolerance);
+            await bot.pathfinder.goto(goal);
 
-    console.log(`[BedwarsBot][Nav] Circling around generator for ${duration}ms`);
-    const startTime = Date.now();
-    let angle = 0;
-
-    return new Promise((resolve) => {
-        const circleInterval = setInterval(() => {
-            if (!bot.entity || Date.now() - startTime > duration) {
-                clearInterval(circleInterval);
-                bot.clearControlStates();
-                resolve();
-                return;
+            clearTimeout(timeoutId);
+            const duration = ((Date.now() - startTime) / 1000).toFixed(1);
+            console.log(`[BedwarsBot][Nav] Reached ${label} in ${duration}s`);
+            resolve(true);
+        } catch (err) {
+            clearTimeout(timeoutId);
+            console.log(`[BedwarsBot][Nav] Movement failed: ${err.message}`);
+            const finalDist = bot.entity.position.distanceTo(targetVec);
+            if (finalDist <= tolerance + 1) {
+                resolve(true);
+            } else {
+                reject(err);
             }
-
-            angle += 0.15;
-            const targetX = center.x + Math.cos(angle) * radius;
-            const targetZ = center.z + Math.sin(angle) * radius;
-            const targetPos = new Vec3(targetX, center.y, targetZ);
-
-            const direction = targetPos.minus(bot.entity.position);
-            const yaw = Math.atan2(-direction.x, -direction.z);
-            bot.look(yaw, 0);
-
-            bot.setControlState('forward', true);
-            bot.setControlState('sprint', false);
-
-        }, 50);
+        } finally {
+            bot.clearControlStates();
+        }
     });
 }
+
+// Movement is now handled entirely by Mineflayer's pathfinder
+
+// Main movement function is moveToTarget
+// No need for specialized movement patterns for now
 
 function countInventory(bot, itemName) {
   try {
@@ -328,14 +285,14 @@ async function collectGeneratorItems(bot, generatorPos, requirements = { iron_in
 
     const needs = () => Object.entries(requirements).some(([name, amount]) => countInventory(bot, name) < amount);
 
-    // Move directly on top of generator (within 0.25 blocks)
+    // Move to generator with high precision
     try {
         await moveToTarget(bot, generatorPos, {
             tolerance: 0.25,
             timeout: 5000,
             sprint: true,
             jump: true,
-            label: 'generator center'
+            label: 'generator'
         });
     } catch (e) {
         console.log('[BedwarsBot][Routine] Could not reach exact generator position, staying nearby');
@@ -344,19 +301,18 @@ async function collectGeneratorItems(bot, generatorPos, requirements = { iron_in
     let lastLog = Date.now();
 
     while (needs() && bot._bw.gameStarted && Date.now() - startTime < timeout) {
-        // Just wait at generator, items will come to us
+        // Stay at generator and collect items
         await sleep(500);
 
         if (Date.now() - lastLog > 3000) {
             const status = Object.entries(requirements)
                 .map(([k, v]) => `${k}=${countInventory(bot, k)}/${v}`)
                 .join(', ');
-            console.log(`[BedwarsBot][Routine] Waiting at generator: ${status}`);
+            console.log(`[BedwarsBot][Routine] Collecting at generator: ${status}`);
             lastLog = Date.now();
         }
     }
 
-    bot.clearControlStates();
     const finalStatus = Object.entries(requirements)
         .map(([k, v]) => `${k}=${countInventory(bot, k)}/${v}`)
         .join(', ');
@@ -393,22 +349,25 @@ async function interactWithShopkeeper(bot, shopkeeperPos) {
 
     console.log('[BedwarsBot][Routine] Moving to shopkeeper...');
 
-    // Get shopkeeper locations based on current map if no specific position provided
+    // Get shop data based on current map if no specific position provided
     if (!shopkeeperPos && bot._bw.locrawInfo && bot._bw.locrawInfo.map) {
-        const shopkeepers = getShopkeeperLocations(bot._bw.locrawInfo.map);
-        if (shopkeepers.length > 0) {
-            // Find closest shopkeeper
+        const shopData = getShopData(bot._bw.locrawInfo.map);
+        if (shopData.item_shops.length > 0) {
+            // Find closest item shop
             let minDist = Infinity;
             let closest = null;
-            for (const pos of shopkeepers) {
+            for (const shop of shopData.item_shops) {
+                const pos = shop.position;
                 const dist = bot.entity.position.distanceTo(new Vec3(pos.x, pos.y, pos.z));
                 if (dist < minDist) {
                     minDist = dist;
-                    closest = pos;
+                    closest = shop;
                 }
             }
             if (closest) {
-                shopkeeperPos = new Vec3(closest.x, closest.y, closest.z);
+                shopkeeperPos = new Vec3(closest.position.x, closest.position.y, closest.position.z);
+                // Store additional shop info for entity validation
+                bot._bw.currentShop = closest;
             }
         }
     }
@@ -421,79 +380,295 @@ async function interactWithShopkeeper(bot, shopkeeperPos) {
     // Scan for villagers while approaching
     let targetVillager = null;
     for (let i = 0; i < 3; i++) {
-        const villagers = Object.values(bot.entities || {})
-            .filter(e => e && e.type === 'villager')
+        // Find entities near the expected shop position that match our criteria
+        const nearbyEntities = Object.values(bot.entities || {})
+            .filter(e => e && e.position && shopkeeperPos.distanceTo(e.position) <= 2)
             .map(e => ({
                 entity: e,
-                distance: e.position.distanceTo(bot.entity.position)
-            }))
-            .sort((a, b) => a.distance - b.distance);
+                type: e.type,
+                name: e.name,
+                displayName: e.displayName,
+                distance: e.position.distanceTo(shopkeeperPos)
+            }));
 
-        if (villagers.length > 0) {
-            targetVillager = villagers[0].entity;
-            console.log(`[BedwarsBot][Routine] Found villager entity ${villagers[0].distance.toFixed(1)}m away`);
+        // Look for the villager entity and verify with armor stand markers
+        const shopVillager = nearbyEntities.find(e =>
+            e.type === 'mob' &&
+            e.name === 'Villager' &&
+            nearbyEntities.some(marker =>
+                marker.type === 'object' &&
+                marker.name === 'ArmorStand' &&
+                marker.displayName &&
+                (marker.displayName.includes('ITEM SHOP') || marker.displayName.includes('RIGHT CLICK'))
+            )
+        );
+
+        if (shopVillager) {
+            targetVillager = shopVillager.entity;
+            console.log(`[BedwarsBot][Shop] Found item shop villager ${shopVillager.distance.toFixed(1)}m away`);
             break;
         }
+
         await sleep(200);
     }
 
     // Move to villager position (entity or static)
     const targetPos = targetVillager ? targetVillager.position : shopkeeperPos;
 
-    try {
-        await moveToTarget(bot, targetPos, {
-            tolerance: 2.5,
-            timeout: 10000,
-            sprint: true,
-            jump: true,
-            label: 'shopkeeper'
-        });
-    } catch (e) {
-        console.log(`[BedwarsBot][Routine] Could not reach shopkeeper: ${e.message}`);
+    // Try to reach the shopkeeper with multiple attempts if needed
+    let moveAttempts = 0;
+    const maxMoveAttempts = 3;
+
+    while (moveAttempts < maxMoveAttempts) {
+        moveAttempts++;
+        console.log(`[BedwarsBot][Shop] Attempting to reach shopkeeper (attempt ${moveAttempts}/${maxMoveAttempts})`);
+
+        try {
+            await moveToTarget(bot, targetPos, {
+                tolerance: 3.0,  // Full 3 block range
+                timeout: 8000,   // Longer timeout
+                sprint: true,
+                jump: true,
+                label: 'shopkeeper'
+            });
+
+            // If we get here, movement succeeded
+            console.log('[BedwarsBot][Shop] Successfully reached shopkeeper position');
+            break;
+
+        } catch (e) {
+            console.log(`[BedwarsBot][Shop] Movement attempt ${moveAttempts} failed: ${e.message}`);
+
+            // Check if we're close enough despite path failure
+            const dist = bot.entity.position.distanceTo(targetPos);
+            console.log(`[BedwarsBot][Shop] Current distance to shopkeeper: ${dist.toFixed(1)} blocks`);
+
+            if (dist <= 3.5) {
+                console.log('[BedwarsBot][Shop] Close enough to interact despite path failure');
+                break;
+            }
+
+            // If this wasn't the last attempt, wait a bit before trying again
+            if (moveAttempts < maxMoveAttempts) {
+                console.log('[BedwarsBot][Shop] Waiting before retry...');
+                await sleep(500);
+            } else {
+                console.log('[BedwarsBot][Shop] All movement attempts failed');
+                return null;
+            }
+        }
     }
 
     bot.clearControlStates();
     await sleep(300);
 
+    // Debug entities near expected shopkeeper position
+    console.log('[BedwarsBot][Debug] Scanning for entities near shopkeeper position...');
+    const nearbyEntities = Object.values(bot.entities || {})
+        .filter(e => e && e.position && shopkeeperPos.distanceTo(e.position) <= 2)
+        .map(e => ({
+            type: e.type,
+            name: e.name,
+            displayName: e.displayName,
+            metadata: e.metadata,
+            position: e.position,
+            distance: shopkeeperPos.distanceTo(e.position)
+        }));
+
+    if (nearbyEntities.length > 0) {
+        console.log('[BedwarsBot][Debug] Entities within 2 blocks of expected shopkeeper position:');
+        nearbyEntities.forEach(e => {
+            console.log(`  - Type: ${e.type}`);
+            console.log(`    Name: ${e.name || 'unnamed'}`);
+            console.log(`    DisplayName: ${e.displayName || 'no display name'}`);
+            console.log(`    Distance: ${e.distance.toFixed(2)} blocks`);
+            console.log(`    Position: (${e.position.x.toFixed(1)}, ${e.position.y.toFixed(1)}, ${e.position.z.toFixed(1)})`);
+            if (e.metadata) console.log(`    Metadata: ${JSON.stringify(e.metadata)}`);
+            console.log('');
+        });
+    } else {
+        console.log('[BedwarsBot][Debug] No entities found within 2 blocks of expected shopkeeper position');
+    }
+
     // Find villager entity if we don't have one yet
     if (!targetVillager) {
-        const villagers = Object.values(bot.entities || {})
-            .filter(e => e && e.type === 'villager')
-            .map(e => ({
-                entity: e,
-                distance: e.position.distanceTo(bot.entity.position)
-            }))
-            .sort((a, b) => a.distance - b.distance);
+        // First try to find a villager from the nearby entities we already scanned
+        const nearbyVillager = nearbyEntities.find(e =>
+            e.type === 'mob' &&
+            e.name === 'Villager' &&
+            e.distance < 3
+        );
 
-        if (villagers.length > 0 && villagers[0].distance < 5) {
-            targetVillager = villagers[0].entity;
-            console.log(`[BedwarsBot][Routine] Found villager ${villagers[0].distance.toFixed(1)}m away`);
+        if (nearbyVillager) {
+            targetVillager = Object.values(bot.entities || {})
+                .find(e => e && e.position &&
+                    e.position.x === nearbyVillager.position.x &&
+                    e.position.y === nearbyVillager.position.y &&
+                    e.position.z === nearbyVillager.position.z
+                );
+            if (targetVillager) {
+                console.log(`[BedwarsBot][Shop] Using villager from nearby scan (distance: ${nearbyVillager.distance.toFixed(1)}m)`);
+            }
+        }
+
+        // If still not found, do a broader entity search
+        if (!targetVillager) {
+            const villagers = Object.values(bot.entities || {})
+                .filter(e => e && e.type === 'mob' && e.name === 'Villager')
+                .map(e => ({
+                    entity: e,
+                    distance: e.position.distanceTo(bot.entity.position)
+                }))
+                .sort((a, b) => a.distance - b.distance);
+            if (villagers.length > 0 && villagers[0].distance < 3) {
+                targetVillager = villagers[0].entity;
+                console.log(`[BedwarsBot][Shop] Found villager from entity search (distance: ${villagers[0].distance.toFixed(1)}m)`);
+            }
         }
     }
 
     if (!targetVillager) {
-        console.log('[BedwarsBot][Routine] No villager entity found');
+        console.log('[BedwarsBot][Shop] No villager entity found for interaction');
         return null;
     }
 
-    // Face and interact with villager
-    await bot.lookAt(targetVillager.position.offset(0, 1, 0));
-    await sleep(200);
+    // Face and interact with villager - look at the head level for better interaction
+    console.log(`[BedwarsBot][Shop] Looking at villager at (${targetVillager.position.x.toFixed(1)}, ${targetVillager.position.y.toFixed(1)}, ${targetVillager.position.z.toFixed(1)})`);
+    await bot.lookAt(targetVillager.position.offset(0, 1.6, 0)); // Look at head level (1.6 blocks up)
+    await sleep(300); // Give more time for look to complete
 
-    const windowPromise = waitForWindow(bot, window =>
-        window && window.title && window.title.toLowerCase().includes('item shop'),
-        5000
-    );
+    const windowPromise = waitForWindow(bot, window => {
+        // First check if window exists and has slots
+        if (!window || !window.slots || !window.slots.length) return false;
 
-    console.log(`[BedwarsBot][Routine] Right-clicking villager (distance: ${bot.entity.position.distanceTo(targetVillager.position).toFixed(1)}m)`);
-    bot.activateEntity(targetVillager);
+        // Check window title
+        if (window.title && window.title.toLowerCase().includes('item shop')) return true;
+
+        // Check for common shop items
+        return window.slots.some(slot =>
+            slot && slot.displayName && (
+                slot.displayName.toLowerCase().includes('blocks') ||
+                slot.displayName.toLowerCase().includes('quick buy') ||
+                slot.displayName.toLowerCase().includes('wool') ||
+                slot.displayName.toLowerCase().includes('bridge egg')
+            )
+        );
+    }, 10000); // Increased timeout to 10 seconds
+
+    // Try to interact with the villager multiple times if needed
+    let attempts = 0;
+    const maxAttempts = 5; // Increased attempts
+
+    while (attempts < maxAttempts) {
+        attempts++;
+        console.log(`[BedwarsBot][Shop] Attempting to interact with villager (attempt ${attempts}/${maxAttempts}, distance: ${bot.entity.position.distanceTo(targetVillager.position).toFixed(1)}m)`);
+
+        try {
+            // Look directly at villager's upper body/head for better interaction
+            const lookHeight = attempts % 2 === 0 ? 1.6 : 1.4; // Alternate between head and chest
+            console.log(`[BedwarsBot][Shop] Looking at height ${lookHeight}`);
+            await bot.lookAt(targetVillager.position.offset(0, lookHeight, 0));
+            await sleep(200); // Longer look delay
+
+            // Enhanced interaction sequence
+            await bot.lookAt(targetVillager.position.offset(0, lookHeight, 0), true); // Force head update
+            await sleep(150); // Wait for look to settle
+
+            // Start with sneak
+            bot.setControlState('sneak', true);
+            await sleep(100);
+
+            // Attack sequence
+            bot.attack(targetVillager);
+            await sleep(200); // Longer delay after attack
+
+            // Rapid right-click sequence
+            for (let i = 0; i < 4; i++) {
+                if (i % 2 === 0) {
+                    bot.activateEntity(targetVillager);
+                } else {
+                    bot.useOn(targetVillager);
+                }
+                await sleep(100); // Consistent timing between clicks
+            }
+
+            // One final interaction with both methods
+            bot.activateEntity(targetVillager);
+            await sleep(50);
+            bot.useOn(targetVillager);
+
+            await sleep(100);
+            bot.setControlState('sneak', false);
+
+            // Wait a short time to see if the window opens
+            const windowOpened = await Promise.race([
+                windowPromise,
+                sleep(1000).then(() => false)
+            ]);
+
+            if (windowOpened) {
+                console.log('[BedwarsBot][Shop] Successfully opened shop window');
+                return windowOpened;
+            }
+
+            // If window didn't open, try moving slightly closer
+            if (attempts < maxAttempts) {
+                // If we're too far away, try to get closer
+                const dist = bot.entity.position.distanceTo(targetVillager.position);
+                if (dist > 3) {
+                    await moveToTarget(bot, targetVillager.position, {
+                        tolerance: 2.8,
+                        timeout: 3000,
+                        sprint: true,
+                        jump: true,
+                        label: 'shopkeeper (retry)'
+                    });
+                }
+                await sleep(200);
+            }
+        } catch (e) {
+            console.log(`[BedwarsBot][Shop] Interaction attempt ${attempts} failed:`, e.message);
+            if (attempts >= maxAttempts) throw e;
+            await sleep(200);
+        }
+    }
 
     try {
         const window = await windowPromise;
         console.log('[BedwarsBot][Routine] Shop window opened!');
 
-        // Parse shop contents
-        parseShopWindow(bot, window);
+        // Parse and analyze shop contents
+        const shopItems = parseShopWindow(bot, window);
+
+        // Print complete shop analysis
+        if (bot._bw.lastShopAnalysis) {
+            console.log('\n[BedwarsBot][Shop] Complete Shop Analysis:');
+            console.log('----------------------------------------');
+
+            // Print all categories first
+            console.log('\nAvailable Categories:');
+            bot._bw.lastShopAnalysis.categories.forEach(cat => {
+                console.log(`  - ${cat.name} (Slot ${cat.slot})`);
+            });
+
+            // Print items by category with detailed information
+            console.log('\nItems by Category:');
+            for (const [category, items] of bot._bw.lastShopAnalysis.categorizedItems) {
+                console.log(`\n${category}:`);
+                items.forEach(item => {
+                    console.log(`\n  ${item.displayName}`);
+                    console.log(`    Slot: ${item.slot}`);
+                    if (item.cost) console.log(`    Cost: ${item.cost.amount} ${item.cost.currency}`);
+                    if (item.properties.quantity) console.log(`    Quantity: ${item.properties.quantity}`);
+                    if (item.properties.damage) console.log(`    Damage: ${item.properties.damage}`);
+                    if (item.properties.protection) console.log(`    Protection: ${item.properties.protection}`);
+                    if (item.properties.durability) console.log(`    Durability: ${item.properties.durability}`);
+                    if (item.properties.effects) console.log(`    Effects: ${item.properties.effects}`);
+                    if (item.lore) console.log(`    Description: ${item.lore.replace(/§[0-9a-fk-or]/g, '')}`);
+                });
+            }
+            console.log('\n----------------------------------------');
+        }
 
         return window;
     } catch (e) {
@@ -506,43 +681,134 @@ function parseShopWindow(bot, window) {
     if (!window || !window.slots) return;
 
     console.log('[BedwarsBot][Shop] Parsing shop contents...');
-    const mcData = bot._bw.mcData || minecraftData(bot.version);
+    console.log(`[BedwarsBot][Shop] Window Title: ${window.title || 'Unknown'}`);
+    console.log(`[BedwarsBot][Shop] Total Slots: ${window.slots.length}`);
 
+    const mcData = bot._bw.mcData || minecraftData(bot.version);
+    const categories = new Map();
     const items = [];
+
+    // First pass - identify categories and navigation items
+    const navigationItems = window.slots
+        .map((item, index) => {
+            if (!item || !item.displayName) return null;
+            const name = item.displayName.toLowerCase();
+            if (name.includes('quick buy') ||
+                name.includes('blocks') ||
+                name.includes('melee') ||
+                name.includes('armor') ||
+                name.includes('tools') ||
+                name.includes('ranged') ||
+                name.includes('potions') ||
+                name.includes('utility')) {
+                return {
+                    slot: index,
+                    name: item.displayName,
+                    type: 'category'
+                };
+            }
+            return null;
+        })
+        .filter(Boolean);
+
+    console.log('\n[BedwarsBot][Shop] Shop Categories:');
+    navigationItems.forEach(nav => {
+        console.log(`  - ${nav.name} (Slot ${nav.slot})`);
+    });
+
+    // Second pass - detailed item analysis
     window.slots.forEach((item, index) => {
         if (!item || !item.name) return;
 
         const displayName = item.displayName || item.name;
         const lore = item.lore || '';
-
-        // Try to extract cost from lore
-        let cost = null;
         const loreStr = typeof lore === 'string' ? lore : JSON.stringify(lore);
 
-        // Match patterns like "Cost: 4 Iron" or "4 Iron Ingots"
-        const costMatch = loreStr.match(/(\d+)\s*(Iron|Gold|Emerald|Diamond)/i);
-        if (costMatch) {
-            cost = {
-                amount: parseInt(costMatch[1], 10),
-                currency: costMatch[2].toLowerCase()
-            };
+        // Enhanced cost extraction
+        let cost = null;
+        const costs = [];
+        const costRegexes = [
+            /(\d+)\s*(Iron|Gold|Emerald|Diamond)(?:\s*Ingots?)?/gi,
+            /Cost:\s*(\d+)\s*(Iron|Gold|Emerald|Diamond)/gi
+        ];
+
+        for (const regex of costRegexes) {
+            let match;
+            while ((match = regex.exec(loreStr)) !== null) {
+                costs.push({
+                    amount: parseInt(match[1], 10),
+                    currency: match[2].toLowerCase()
+                });
+            }
         }
 
-        items.push({
+        if (costs.length > 0) {
+            cost = costs[0]; // Use first cost found
+        }
+
+        // Try to extract item properties from lore
+        const properties = {
+            damage: loreStr.match(/Damage:\s*(\d+)/i)?.[1],
+            protection: loreStr.match(/Protection:\s*(\d+)/i)?.[1],
+            durability: loreStr.match(/Durability:\s*(\d+)/i)?.[1],
+            effects: loreStr.match(/Effect:\s*([^"}\n]+)/i)?.[1],
+            quantity: loreStr.match(/Amount:\s*(\d+)/i)?.[1] || item.count
+        };
+
+        const itemInfo = {
             slot: index,
             name: item.name,
             displayName,
             count: item.count,
             cost,
+            properties,
+            lore: loreStr,
             metadata: item.metadata
-        });
+        };
+
+        items.push(itemInfo);
     });
 
-    console.log(`[BedwarsBot][Shop] Found ${items.length} items in shop:`);
+    // Group items by apparent category
+    const categorizedItems = new Map();
     items.forEach(item => {
-        const costStr = item.cost ? `${item.cost.amount} ${item.cost.currency}` : 'unknown cost';
-        console.log(`  Slot ${item.slot}: ${item.displayName} (${costStr})`);
+        let category = 'Other';
+        const name = item.displayName.toLowerCase();
+
+        if (name.includes('sword') || name.includes('stick')) category = 'Melee';
+        else if (name.includes('bow') || name.includes('arrow')) category = 'Ranged';
+        else if (name.includes('wool') || name.includes('stone') || name.includes('wood')) category = 'Blocks';
+        else if (name.includes('potion')) category = 'Potions';
+        else if (name.includes('pickaxe') || name.includes('axe') || name.includes('shears')) category = 'Tools';
+        else if (name.includes('leather') || name.includes('chainmail') || name.includes('iron') || name.includes('diamond') && name.includes('armor')) category = 'Armor';
+        else if (name.includes('tnt') || name.includes('pearl') || name.includes('egg')) category = 'Utility';
+
+        if (!categorizedItems.has(category)) categorizedItems.set(category, []);
+        categorizedItems.get(category).push(item);
     });
+
+    // Print detailed shop analysis
+    console.log('\n[BedwarsBot][Shop] Detailed Shop Analysis:');
+    for (const [category, categoryItems] of categorizedItems) {
+        console.log(`\n${category}:`);
+        categoryItems.forEach(item => {
+            const costStr = item.cost ? `${item.cost.amount} ${item.cost.currency}` : 'unknown cost';
+            console.log(`  [Slot ${item.slot}] ${item.displayName}`);
+            console.log(`    Cost: ${costStr}`);
+            if (item.properties.quantity) console.log(`    Quantity: ${item.properties.quantity}`);
+            if (item.properties.damage) console.log(`    Damage: ${item.properties.damage}`);
+            if (item.properties.protection) console.log(`    Protection: ${item.properties.protection}`);
+            if (item.properties.durability) console.log(`    Durability: ${item.properties.durability}`);
+            if (item.properties.effects) console.log(`    Effects: ${item.properties.effects}`);
+        });
+    }
+
+    // Store the analyzed shop data for future reference
+    bot._bw.lastShopAnalysis = {
+        categories: navigationItems,
+        items: items,
+        categorizedItems: categorizedItems
+    };
 
     return items;
 }
@@ -550,26 +816,77 @@ function parseShopWindow(bot, window) {
 async function purchaseWool(bot, window) {
   if (!window) return;
   console.log('[BedwarsBot][Routine] Attempting to purchase wool…');
-  const findWoolSlot = () => window.slots.findIndex(item => item && item.name && item.name.toLowerCase().includes('wool'));
-  let slot = findWoolSlot();
-  if (slot === -1) {
-    const blocksSlot = window.slots.findIndex(item => item && item.displayName && item.displayName.toLowerCase().includes('blocks'));
-    if (blocksSlot !== -1) {
-      console.log('[BedwarsBot][Routine] Opening Blocks category.');
-      await bot.clickWindow(blocksSlot, 0, 0);
-      await sleep(250);
-      slot = findWoolSlot();
+
+  // Function to find wool slot
+  const findWoolSlot = () => window.slots.findIndex(item =>
+    item && (
+      (item.name && item.name.toLowerCase().includes('wool')) ||
+      (item.displayName && item.displayName.toLowerCase().includes('wool'))
+    )
+  );
+
+  // Function to find blocks category
+  const findBlocksSlot = () => window.slots.findIndex(item =>
+    item && item.displayName && item.displayName.toLowerCase().includes('blocks')
+  );
+
+  const maxAttempts = 3;
+  let attempts = 0;
+
+  while (attempts < maxAttempts) {
+    attempts++;
+    console.log(`[BedwarsBot][Routine] Purchase attempt ${attempts}/${maxAttempts}`);
+
+    try {
+      // First try direct wool slot
+      let slot = findWoolSlot();
+
+      // If wool not found directly, try blocks category
+      if (slot === -1) {
+        const blocksSlot = findBlocksSlot();
+        if (blocksSlot !== -1) {
+          console.log('[BedwarsBot][Routine] Opening Blocks category.');
+          await bot.clickWindow(blocksSlot, 0, 0);
+          await sleep(500); // Increased delay for menu transition
+          slot = findWoolSlot();
+        }
+      }
+
+      // If still no wool found
+      if (slot === -1) {
+        console.log('[BedwarsBot][Routine] Wool not found in shop UI.');
+        if (attempts >= maxAttempts) {
+          await bot.closeWindow(window);
+          return;
+        }
+        await sleep(300);
+        continue;
+      }
+
+      // Attempt purchase with retry handling
+      console.log(`[BedwarsBot][Routine] Clicking wool in slot ${slot}`);
+      await bot.clickWindow(slot, 0, 0);
+
+      // Wait longer for transaction to complete
+      await sleep(500);
+
+      // Only close window on success or final attempt
+      if (attempts >= maxAttempts) {
+        await bot.closeWindow(window);
+      }
+
+      console.log('[BedwarsBot][Routine] Wool purchase attempt complete.');
+      return;
+
+    } catch (e) {
+      console.log(`[BedwarsBot][Routine] Purchase attempt ${attempts} failed:`, e.message);
+      if (attempts >= maxAttempts) {
+        await bot.closeWindow(window);
+        return;
+      }
+      await sleep(500); // Wait before retry
     }
   }
-  if (slot === -1) {
-    console.log('[BedwarsBot][Routine] Wool not found in shop UI.');
-    await bot.closeWindow(window);
-    return;
-  }
-  await bot.clickWindow(slot, 0, 0);
-  await sleep(200);
-  await bot.closeWindow(window);
-  console.log('[BedwarsBot][Routine] Wool purchase attempt complete.');
 }
 
 async function fastResourceRoutine(bot) {
@@ -623,13 +940,16 @@ async function fastResourceRoutine(bot) {
             }
         }
 
-        if (!targetShopkeeper) {
-            let minDist = Infinity;
-            for (const pos of STATIC_SHOPKEEPERS) {
-                const dist = bot.entity.position.distanceTo(new Vec3(pos.x, pos.y, pos.z));
-                if (dist < minDist) {
-                    minDist = dist;
-                    targetShopkeeper = new Vec3(pos.x, pos.y, pos.z);
+        if (!targetShopkeeper && bot._bw.locrawInfo && bot._bw.locrawInfo.map) {
+            const shopkeepers = getShopkeeperLocations(bot._bw.locrawInfo.map);
+            if (shopkeepers.length > 0) {
+                let minDist = Infinity;
+                for (const pos of shopkeepers) {
+                    const dist = bot.entity.position.distanceTo(new Vec3(pos.x, pos.y, pos.z));
+                    if (dist < minDist) {
+                        minDist = dist;
+                        targetShopkeeper = new Vec3(pos.x, pos.y, pos.z);
+                    }
                 }
             }
         }
@@ -720,14 +1040,39 @@ function createBot() {
   bot.once('spawn', () => {
     console.log('[BedwarsBot] Spawned. Configuring pathfinder...');
 
+    // Configure base movement settings
     const defaultMove = new Movements(bot, mcData);
-    defaultMove.allowSprinting = true;
-    defaultMove.allowParkour = true;
-    defaultMove.canDig = false;
-    defaultMove.allow1by1towers = true;
 
+    // Basic settings for speed
+    defaultMove.canDig = false;
+    defaultMove.allow1by1towers = false;
+    defaultMove.allowParkour = false;
+    defaultMove.allowSprinting = true;
+    defaultMove.dontCreateFlow = true;
+
+    // Movement speed settings
+    defaultMove.walkSpeed = 4.317; // Max possible walk speed
+    defaultMove.sprintSpeed = 5.612; // Max possible sprint speed
+    defaultMove.springCost = 0; // No sprint penalty
+    defaultMove.backwardSpeed = 2.5;
+    defaultMove.ascendSpeed = 0.5;
+    defaultMove.descendSpeed = 4.0;
+
+    // Physics tuning
+    defaultMove.gravity = 0.08;
+    defaultMove.friction = 0.98;
+    defaultMove.stepHeight = 0.6;
+    defaultMove.negligeableVelocity = 0.003;
+    defaultMove.maxDropDown = 4;
+
+    // Quick response settings
+    defaultMove.tickTimeout = 40; // Faster ticks
+    defaultMove.turnSpeed = 2.5; // Faster turning
+    defaultMove.acceleration = 0.1; // Quick acceleration
+
+    // Apply movement config
     bot.pathfinder.setMovements(defaultMove);
-    bot.pathfinder.thinkTimeout = 20000;
+    bot.pathfinder.thinkTimeout = 100; // Much faster path calculations
 
     console.log('[BedwarsBot] Pathfinder configured. Ready.');
 
@@ -792,6 +1137,28 @@ function createBot() {
     setTimeout(createBot, reconnectDelayMs);
   });
 
+  // Chat command handler
+bot.on('chat', (username, message) => {
+    if (message.toLowerCase() === 'come to me') {
+        const player = bot.players[username];
+        if (!player || !player.entity) {
+            bot.chat(`I can't see you, ${username}!`);
+            return;
+        }
+
+        console.log(`[BedwarsBot][Nav] Moving to player ${username}`);
+        moveToTarget(bot, player.entity.position, {
+            tolerance: 2,
+            timeout: 10000,
+            sprint: true,
+            label: username
+        }).catch(err => {
+            console.log(`[BedwarsBot][Nav] Failed to reach ${username}: ${err.message}`);
+            bot.chat(`Sorry ${username}, I couldn't reach you!`);
+        });
+    }
+});
+
   return bot;
 }
 
@@ -845,28 +1212,51 @@ function phaseReset(bot) {
   bot._bw.lastPlayerSnapshotAt = 0;
   if (bot._bw.tabDebugLogged && bot._bw.tabDebugLogged.clear) bot._bw.tabDebugLogged.clear();
   bot._bw.lastTimerWrite = 0;
-  bot._bw.projectiles.clear();
-  bot._bw.projectileLog = [];
-  bot._bw.playerStateLog = [];
-  bot._bw.pendingRespawnChecks.clear();
-  setPhase(bot, 'idle');
-  bot._bw.afkWarningAt = null;
-  bot._bw.rejoinAttemptedAt = null;
-  bot._bw.afkNextStepForward = true;
-  if (bot._bw.afkMoveTimeout) {
-    clearTimeout(bot._bw.afkMoveTimeout);
-    bot._bw.afkMoveTimeout = null;
-  }
 }
 
 function watchAFK(bot) {
-    if (!bot.entity || !bot.entity.velocity) return;
+    // Only run AFK prevention during active gameplay
+    if (!bot.entity || !bot.entity.velocity || !bot._bw || !bot._bw.gameStarted) return;
+
     const vel = bot.entity.velocity;
     const speed2 = vel.x * vel.x + vel.y * vel.y + vel.z * vel.z;
+
     if (speed2 < 1e-6) {
+        // Only move if we haven't moved for a while (5 seconds)
+        const now = Date.now();
+        if (!bot._bw.lastStationaryTime) {
+            bot._bw.lastStationaryTime = now;
+            return;
+        }
+
+        if (now - bot._bw.lastStationaryTime < 5000) return;
+
+        // Get current position
         const pos = bot.entity.position.clone();
-        const goal = new pathfinderGoals.GoalNear(pos.x + 0.5, pos.y, pos.z, 1);
-        bot.pathfinder.setGoal(goal, false);
+
+        // Find a safe position to move to (in a small circle around current position)
+        const angle = Math.random() * 2 * Math.PI;
+        const radius = 2;
+        const targetX = pos.x + Math.cos(angle) * radius;
+        const targetZ = pos.z + Math.sin(angle) * radius;
+
+        console.log('[BedwarsBot][AFK] Moving to prevent AFK kick');
+
+        // Configure movements for AFK prevention
+        const movements = new Movements(bot, bot._bw.mcData);
+        movements.allowSprinting = false;
+        movements.allowParkour = false;
+        movements.canDig = false;
+        movements.dontCreateFlow = true;
+        movements.strict = true;
+        bot.pathfinder.setMovements(movements);
+
+        // Create a goal with small tolerance
+        const goal = new pathfinderGoals.GoalNear(targetX, pos.y, targetZ, 0.5);
+        bot.pathfinder.setGoal(goal, true);
+    } else {
+        // Reset the stationary timer when we move
+        bot._bw.lastStationaryTime = null;
     }
 }
 

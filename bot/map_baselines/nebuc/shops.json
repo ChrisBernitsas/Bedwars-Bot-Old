@@ -1,0 +1,31 @@
+{
+  "item_shops": [
+    {
+      "position": {
+        "x": -25.5,
+        "y": 81.0,
+        "z": -79.5
+      },
+      "villager": {
+        "type": "mob",
+        "name": "Villager",
+        "displayName": "Villager"
+      },
+      "markers": [
+        {
+          "type": "object",
+          "name": "ArmorStand",
+          "displayName": "§bITEM SHOP",
+          "offset": { "x": 0, "y": 0.2, "z": 0 }
+        },
+        {
+          "type": "object",
+          "name": "ArmorStand",
+          "displayName": "§e§lRIGHT CLICK",
+          "offset": { "x": 0, "y": -0.1, "z": 0 }
+        }
+      ]
+    }
+  ],
+  "team_upgrades": []
+}
