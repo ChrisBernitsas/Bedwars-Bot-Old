@@ -1,0 +1,22 @@
+{
+  "name": "bedwars-bot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "commonjs",
+  "description": "Standalone Hypixel Bedwars bot (mineflayer-based)",
+  "main": "src/bot.js",
+  "scripts": {
+    "start": "node src/bot.js",
+    "start:solo": "node src/bot.js --mode solo",
+    "start:doubles": "node src/bot.js --mode doubles"
+  },
+  "dependencies": {
+    "canvas": "^3.2.0",
+    "minecraft-data": "^3.99.1",
+    "mineflayer": "^4.11.0",
+    "mineflayer-pathfinder": "^2.4.4",
+    "prismarine-auth": "^2.3.1",
+    "prismarine-viewer": "^1.33.0",
+    "yargs": "^17.7.2"
+  }
+}

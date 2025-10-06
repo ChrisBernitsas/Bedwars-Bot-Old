@@ -1,0 +1,16 @@
+[
+  {
+    "modid": "bedwarsbot",
+    "name": "Bedwars Bot",
+    "description": "Hypixel-approved Bedwars telemetry and automation tooling.",
+    "version": "${version}",
+    "mcversion": "${mcversion}",
+    "url": "",
+    "updateUrl": "",
+    "authorList": ["Bedwars Bot Team"],
+    "credits": "",
+    "logoFile": "",
+    "screenshots": [],
+    "dependencies": []
+  }
+]

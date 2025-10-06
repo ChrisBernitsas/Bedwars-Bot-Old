@@ -1,0 +1,40 @@
+{
+  "default": {
+    "label": "boxscan",
+    "bounds": {
+      "min": {
+        "x": -120,
+        "y": 30,
+        "z": -120
+      },
+      "max": {
+        "x": 120,
+        "y": 140,
+        "z": 120
+      }
+    },
+    "sliceHeight": 6,
+    "step": 1,
+    "delayMs": 20000
+  },
+  "nebuc": {
+    "label": "nebuc-box",
+    "bounds": {
+      "min": {
+        "x": -100,
+        "y": 35,
+        "z": -100
+      },
+      "max": {
+        "x": 100,
+        "y": 120,
+        "z": 100
+      }
+    },
+    "sliceHeight": 4,
+    "step": 1,
+    "delayMs": 40000,
+    "throttleEvery": 48,
+    "throttleMs": 60
+  }
+}
