@@ -167,6 +167,145 @@ function closeLogStream(reason) {
 // FAST DIRECT CONTROL MOVEMENT SYSTEM
 // ============================================
 
+async function planAndMoveToTarget(bot, target, options = {}) {
+    const fallbackDirectRun = () => moveToTarget(bot, target, options);
+
+    if (!bot || !bot.entity || !bot.pathfinder || typeof bot.pathfinder.getPathTo !== 'function') {
+        return fallbackDirectRun();
+    }
+
+    const label = options.label || 'target';
+    const tolerance = options.tolerance ?? 1.5;
+    const plannerTimeout = options.plannerTimeout ?? 750;
+    const plannerMaxNodes = options.plannerMaxNodes ?? 2000;
+    const plannerMinSeparation = options.plannerMinSeparation ?? 1.25;
+
+    const directOptions = { ...options };
+    delete directOptions.plannerTimeout;
+    delete directOptions.plannerMaxNodes;
+    delete directOptions.plannerMinSeparation;
+
+    try {
+        const mcData = bot._bw?.mcData || minecraftData(bot.version);
+        const movements = bot.pathfinder.movements || new Movements(bot, mcData);
+        if (!bot.pathfinder.movements) {
+            movements.allowSprinting = true;
+            movements.allowParkour = true;
+            movements.canDig = false;
+            movements.allow1by1towers = true;
+        }
+
+        const plannerGoal = new pathfinderGoals.GoalNear(
+            target.x,
+            target.y,
+            target.z,
+            Math.max(1, Math.ceil(tolerance + 0.5))
+        );
+
+        const planResult = bot.pathfinder.getPathTo(movements, plannerGoal, {
+            timeout: plannerTimeout,
+            maxNodes: plannerMaxNodes
+        });
+
+        if (!planResult || !Array.isArray(planResult.path) || planResult.path.length === 0) {
+            console.log(`[BedwarsBot][Nav] Planner produced no path for ${label}, using direct sprint run.`);
+            return fallbackDirectRun();
+        }
+
+        const toVec3 = node => {
+            if (!node) return null;
+            if (node.position) return toVec3(node.position);
+            if (node.pos) return toVec3(node.pos);
+            if (typeof node.x === 'number' && typeof node.y === 'number' && typeof node.z === 'number') {
+                return new Vec3(node.x, node.y, node.z);
+            }
+            return null;
+        };
+
+        const rawNodes = planResult.path
+            .map(toVec3)
+            .filter(Boolean);
+
+        if (!rawNodes.length) {
+            console.log(`[BedwarsBot][Nav] Planner nodes missing for ${label}, using direct sprint run.`);
+            return fallbackDirectRun();
+        }
+
+        const startPos = bot.entity.position.clone();
+        const startBlock = startPos.floored();
+        let lastNode = startBlock;
+        let lastDir = null;
+        const coarseWaypoints = [];
+
+        const centerBlock = (vec, { center = true } = {}) => {
+            const centered = vec.clone();
+            if (center) {
+                if (Math.abs(centered.x - Math.round(centered.x)) < 1e-3) centered.x += 0.5;
+                if (Math.abs(centered.z - Math.round(centered.z)) < 1e-3) centered.z += 0.5;
+            }
+            return centered;
+        };
+
+        const pushWaypoint = (vec, opts = {}) => {
+            if (!vec) return;
+            const waypoint = centerBlock(vec, opts);
+            if (waypoint.distanceTo(startPos) < plannerMinSeparation * 0.5) return;
+            if (coarseWaypoints.length === 0) {
+                coarseWaypoints.push(waypoint);
+                return;
+            }
+            const prev = coarseWaypoints[coarseWaypoints.length - 1];
+            if (prev.distanceTo(waypoint) >= plannerMinSeparation) {
+                coarseWaypoints.push(waypoint);
+            } else {
+                coarseWaypoints[coarseWaypoints.length - 1] = waypoint;
+            }
+        };
+
+        for (const node of rawNodes) {
+            const delta = node.minus(lastNode);
+            if (delta.distanceTo(new Vec3(0, 0, 0)) < 1e-3) continue;
+            const stepDir = new Vec3(Math.sign(delta.x), Math.sign(delta.y), Math.sign(delta.z));
+            if (!lastDir) {
+                lastDir = stepDir;
+            } else if (stepDir.x !== lastDir.x || stepDir.y !== lastDir.y || stepDir.z !== lastDir.z) {
+                pushWaypoint(lastNode, { center: true });
+                lastDir = stepDir;
+            }
+            lastNode = node;
+        }
+
+        pushWaypoint(lastNode, { center: true });
+        pushWaypoint(new Vec3(target.x, target.y, target.z), { center: false });
+
+        const waypoints = coarseWaypoints.filter((point, index) => {
+            if (index === 0) return true;
+            const prev = coarseWaypoints[index - 1];
+            return prev.distanceTo(point) >= plannerMinSeparation * 0.5;
+        });
+
+        if (waypoints.length <= 1) {
+            console.log(`[BedwarsBot][Nav] Planner path for ${label} collapsed to a single segment; running direct.`);
+            return fallbackDirectRun();
+        }
+
+        console.log(`[BedwarsBot][Nav] Planner created ${waypoints.length} waypoints for ${label} (nodes=${planResult.path.length}, status=${planResult.status}).`);
+
+        for (let i = 0; i < waypoints.length; i++) {
+            const point = waypoints[i];
+            const isFinal = i === waypoints.length - 1;
+            const segmentLabel = waypoints.length > 1 ? `${label} waypoint ${i + 1}/${waypoints.length}` : label;
+            const segmentTolerance = isFinal ? tolerance : Math.min(0.75, Math.max(0.35, tolerance / 2));
+            await moveToTarget(bot, point, { ...directOptions, label: segmentLabel, tolerance: segmentTolerance });
+        }
+
+        return true;
+    } catch (e) {
+        console.log(`[BedwarsBot][Nav] Planner error for ${label}: ${e.message || e}`);
+        return fallbackDirectRun();
+    }
+}
+
 async function moveToTarget(bot, target, options = {}) {
     const {
         tolerance = 1.5,
@@ -316,10 +455,10 @@ async function collectGeneratorItems(bot, generatorPos, requirements = { iron_in
 
     const needs = () => Object.entries(requirements).some(([name, amount]) => countInventory(bot, name) < amount);
 
-    // Move directly on top of generator (within 0.25 blocks)
+    // Move directly on top of generator (within 0.5 blocks)
     try {
-        await moveToTarget(bot, generatorPos, {
-            tolerance: 0.25,
+        await planAndMoveToTarget(bot, generatorPos, {
+            tolerance: 0.5,
             timeout: 5000,
             sprint: true,
             jump: true,
@@ -404,8 +543,8 @@ async function interactWithShopkeeper(bot, shopkeeperPos) {
     const targetPos = targetVillager ? targetVillager.position : shopkeeperPos;
 
     try {
-        await moveToTarget(bot, targetPos, {
-            tolerance: 2.5,
+        await planAndMoveToTarget(bot, targetPos, {
+            tolerance: 3.0,
             timeout: 10000,
             sprint: true,
             jump: true,
@@ -561,7 +700,7 @@ async function fastResourceRoutine(bot) {
             targetGenerator = bot.entity.position.clone();
         } else {
             console.log(`[BedwarsBot][Routine] Target generator: ${targetGenerator}`);
-            await moveToTarget(bot, targetGenerator, {
+            await planAndMoveToTarget(bot, targetGenerator, {
                 tolerance: 3.0,
                 timeout: 8000,
                 sprint: true,
