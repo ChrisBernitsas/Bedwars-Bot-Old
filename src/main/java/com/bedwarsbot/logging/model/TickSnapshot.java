@@ -4,6 +4,8 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 
 import java.util.List;
+import java.util.ArrayList;
+import java.util.Collections;
 
 /**
  * Minimal tick snapshot representation. This will expand to full schema as instrumentation grows.
@@ -44,7 +46,17 @@ public class TickSnapshot {
         this.inventory = inventory;
         this.team = team;
         this.world = world;
-        this.entities = entities;
+        if (entities == null || entities.isEmpty()) {
+            this.entities = Collections.emptyList();
+        } else {
+            List<EntityState> visibleEntities = new ArrayList<>();
+            for (EntityState entity : entities) {
+                if (entity != null && entity.visible) {
+                    visibleEntities.add(entity);
+                }
+            }
+            this.entities = Collections.unmodifiableList(visibleEntities);
+        }
         this.scoreboard = scoreboard;
     }
 
@@ -54,6 +66,14 @@ public class TickSnapshot {
 
     public PlayerState getPlayer() {
         return player;
+    }
+
+    public long getTickIndex() {
+        return tickIndex;
+    }
+
+    public long getWorldTime() {
+        return worldTime;
     }
 
     public InputState getInput() {
@@ -74,9 +94,9 @@ public class TickSnapshot {
 
     public void setComplianceWarnings(java.util.List<String> warnings) {
         if (warnings == null || warnings.isEmpty()) {
-            this.complianceWarnings = java.util.Collections.emptyList();
+            this.complianceWarnings = Collections.emptyList();
         } else {
-            this.complianceWarnings = warnings;
+            this.complianceWarnings = Collections.unmodifiableList(new ArrayList<>(warnings));
         }
     }
 

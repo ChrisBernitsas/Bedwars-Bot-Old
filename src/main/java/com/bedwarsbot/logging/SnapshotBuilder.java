@@ -189,7 +189,7 @@ public class SnapshotBuilder {
                 entity.getHealth(),
                 armor,
                 heldItem,
-                !entity.isInvisible()
+                !entity.isInvisible() && localPlayer.canEntityBeSeen(entity)
             );
             entities.add(state);
         }

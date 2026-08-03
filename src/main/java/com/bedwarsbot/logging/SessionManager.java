@@ -1,6 +1,8 @@
 package com.bedwarsbot.logging;
 
 import com.bedwarsbot.logging.model.TickSnapshot;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -8,116 +10,332 @@ import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileWriter;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.text.SimpleDateFormat;
-import java.util.Date;
+import java.nio.file.StandardOpenOption;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Manages logging sessions and coordinates writing tick snapshots to disk.
+ * Owns session files and a bounded background JSONL writer.
+ * Minecraft objects must never be passed to this class as payloads.
  */
-public class SessionManager {
-    private static final Logger LOGGER = LogManager.getLogger();
-    private static final SimpleDateFormat DATE_FORMAT = new SimpleDateFormat("yyyy-MM-dd");
+public final class SessionManager {
+    private static final Logger LOGGER = LogManager.getLogger(SessionManager.class);
+    private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
+    private static final DateTimeFormatter DAY_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd")
+        .withZone(ZoneOffset.UTC);
 
-    private final ConcurrentLinkedQueue<TickSnapshot> queue = new ConcurrentLinkedQueue<>();
+    public enum WriterState {
+        STOPPED,
+        STARTING,
+        RUNNING,
+        STOPPING,
+        FAILED
+    }
+
+    public static final class Metrics {
+        public final WriterState writerState;
+        public final int queueSize;
+        public final int queueCapacity;
+        public final long droppedRecords;
+        public final long writtenRecords;
+        public final long lastBatchDurationNanos;
+        public final String lastError;
+
+        private Metrics(WriterState writerState,
+                        int queueSize,
+                        int queueCapacity,
+                        long droppedRecords,
+                        long writtenRecords,
+                        long lastBatchDurationNanos,
+                        String lastError) {
+            this.writerState = writerState;
+            this.queueSize = queueSize;
+            this.queueCapacity = queueCapacity;
+            this.droppedRecords = droppedRecords;
+            this.writtenRecords = writtenRecords;
+            this.lastBatchDurationNanos = lastBatchDurationNanos;
+            this.lastError = lastError;
+        }
+    }
+
+    private final File gameDirectory;
+    private final ArrayBlockingQueue<LogRecord> queue;
+    private final int queueCapacity;
+    private final String complianceProfile;
+    private final String testingContext;
+    private final Map<String, Object> sessionConfiguration;
     private final AtomicBoolean active = new AtomicBoolean(false);
+    private final AtomicLong nextSequence = new AtomicLong();
+    private final AtomicLong droppedRecords = new AtomicLong();
+    private final AtomicLong writtenRecords = new AtomicLong();
 
-    private BufferedWriter writer;
-    private Path sessionDir;
-    private Path sessionFile;
+    private volatile WriterState writerState = WriterState.STOPPED;
+    private volatile long lastBatchDurationNanos;
+    private volatile String lastError = "";
+    private volatile Thread writerThread;
+    private volatile BufferedWriter writer;
+    private volatile Path sessionFile;
+    private volatile Path metadataFile;
+    private volatile String sessionId;
+
+    public SessionManager() {
+        this(new File("."), 4096, "unapproved-default", "unspecified", Collections.emptyMap());
+    }
+
+    public SessionManager(File gameDirectory,
+                          int queueCapacity,
+                          String complianceProfile,
+                          String testingContext) {
+        this(gameDirectory, queueCapacity, complianceProfile, testingContext, Collections.emptyMap());
+    }
+
+    public SessionManager(File gameDirectory,
+                          int queueCapacity,
+                          String complianceProfile,
+                          String testingContext,
+                          Map<String, Object> sessionConfiguration) {
+        if (queueCapacity < 16) {
+            throw new IllegalArgumentException("queueCapacity must be at least 16");
+        }
+        this.gameDirectory = gameDirectory == null ? new File(".") : gameDirectory;
+        this.queueCapacity = queueCapacity;
+        this.queue = new ArrayBlockingQueue<>(queueCapacity);
+        this.complianceProfile = complianceProfile == null ? "unapproved-default" : complianceProfile;
+        this.testingContext = testingContext == null ? "unspecified" : testingContext;
+        this.sessionConfiguration = Collections.unmodifiableMap(new LinkedHashMap<>(
+            sessionConfiguration == null ? Collections.<String, Object>emptyMap() : sessionConfiguration
+        ));
+    }
 
     public boolean isActive() {
         return active.get();
     }
 
-    public void startSession() {
-        if (active.compareAndSet(false, true)) {
-            try {
-                initSessionFiles();
-                LOGGER.info("BedwarsBot logging session started: {}", sessionFile);
-            } catch (IOException e) {
-                LOGGER.error("Failed to initialize logging session", e);
-                active.set(false);
-            }
+    public synchronized void startSession() {
+        if (active.get() || writerState == WriterState.STARTING || writerState == WriterState.STOPPING) {
+            return;
+        }
+        writerState = WriterState.STARTING;
+        queue.clear();
+        nextSequence.set(0L);
+        droppedRecords.set(0L);
+        writtenRecords.set(0L);
+        lastError = "";
+        try {
+            initSessionFiles();
+            active.set(true);
+            writerThread = new Thread(this::writerLoop, "bedwarsbot-jsonl-writer");
+            writerThread.setDaemon(true);
+            writerThread.start();
+            enqueueEvent("session", "session_started", Collections.emptyMap(), -1L, -1L);
+            LOGGER.info("BedwarsBot logging session started: {}", sessionFile);
+        } catch (IOException e) {
+            fail("Failed to initialize logging session", e);
+            closeWriter();
         }
     }
 
-    public void stopSession() {
-        if (active.compareAndSet(true, false)) {
-            flushQueue();
-            closeWriter();
-            LOGGER.info("BedwarsBot logging session stopped.");
+    /** Requests a nonblocking clean stop; the background writer drains the queue. */
+    public synchronized void stopSession() {
+        if (!active.get()) {
+            return;
         }
+        offerRecord(newRecord("session", "session_stopped", Collections.emptyMap(), -1L, -1L));
+        writerState = WriterState.STOPPING;
+        active.set(false);
+        Thread currentWriter = writerThread;
+        if (currentWriter != null) {
+            currentWriter.interrupt();
+        }
+        LOGGER.info("BedwarsBot logging session stop requested.");
+    }
+
+    public boolean awaitStopped(long timeoutMillis) throws InterruptedException {
+        Thread currentWriter = writerThread;
+        if (currentWriter == null) {
+            return writerState == WriterState.STOPPED;
+        }
+        currentWriter.join(Math.max(0L, timeoutMillis));
+        return !currentWriter.isAlive() && writerState == WriterState.STOPPED;
     }
 
     public void enqueueSnapshot(TickSnapshot snapshot) {
-        if (!isActive()) {
+        if (snapshot == null) {
             return;
         }
-        queue.add(snapshot);
+        enqueueEvent(
+            "tick_collector",
+            "tick_snapshot",
+            snapshot,
+            snapshot.getTickIndex(),
+            snapshot.getWorldTime()
+        );
     }
 
-    /**
-     * Call each tick to write queued snapshots without blocking the render thread.
-     */
+    public void enqueueEvent(String component,
+                             String type,
+                             Object payload,
+                             long clientTick,
+                             long worldTick) {
+        if (!active.get()) {
+            return;
+        }
+        offerRecord(newRecord(component, type, payload, clientTick, worldTick));
+    }
+
+    /** Retained for source compatibility; serialization is no longer done on the tick thread. */
     public void pumpSerializer() {
-        if (!isActive()) {
-            return;
-        }
-        flushQueue();
+        // Intentionally empty.
     }
 
-    private void flushQueue() {
-        if (writer == null) {
-            return;
-        }
-        TickSnapshot snapshot;
-        while ((snapshot = queue.poll()) != null) {
-            try {
-                writer.write(snapshot.toJson());
-                writer.newLine();
-            } catch (IOException e) {
-                LOGGER.error("Failed to write snapshot", e);
-                active.set(false);
-                break;
-            }
-        }
-        try {
-            writer.flush();
-        } catch (IOException e) {
-            LOGGER.warn("Failed to flush writer", e);
+    public Metrics getMetrics() {
+        return new Metrics(
+            writerState,
+            queue.size(),
+            queueCapacity,
+            droppedRecords.get(),
+            writtenRecords.get(),
+            lastBatchDurationNanos,
+            lastError
+        );
+    }
+
+    public Optional<Path> getActiveSessionFile() {
+        return Optional.ofNullable(sessionFile);
+    }
+
+    public Optional<Path> getMetadataFile() {
+        return Optional.ofNullable(metadataFile);
+    }
+
+    private LogRecord newRecord(String component,
+                                String type,
+                                Object payload,
+                                long clientTick,
+                                long worldTick) {
+        return new LogRecord(
+            sessionId,
+            nextSequence.getAndIncrement(),
+            clientTick,
+            worldTick,
+            System.nanoTime(),
+            Instant.now().toString(),
+            Thread.currentThread().getName(),
+            component == null ? "unknown" : component,
+            type == null ? "unknown" : type,
+            payload
+        );
+    }
+
+    private void offerRecord(LogRecord record) {
+        if (!queue.offer(record)) {
+            droppedRecords.incrementAndGet();
         }
     }
 
     private void initSessionFiles() throws IOException {
-        final String today = DATE_FORMAT.format(new Date());
-        final Path logsDir = new File("logs").toPath();
-        final Path dayDir = logsDir.resolve(today);
-        Files.createDirectories(dayDir);
-
-        final String sessionId = UUID.randomUUID().toString();
-        sessionDir = dayDir;
-        sessionFile = dayDir.resolve("session_" + System.currentTimeMillis() + "_" + sessionId + ".jsonl");
+        Instant now = Instant.now();
+        Path dayDirectory = gameDirectory.toPath().resolve("logs").resolve(DAY_FORMAT.format(now));
+        Files.createDirectories(dayDirectory);
+        sessionId = UUID.randomUUID().toString();
+        String stem = "session_" + now.toEpochMilli() + "_" + sessionId;
+        sessionFile = dayDirectory.resolve(stem + ".jsonl");
+        metadataFile = dayDirectory.resolve(stem + ".meta.json");
         writer = new BufferedWriter(new FileWriter(sessionFile.toFile(), true));
+
+        Map<String, Object> configuration = new LinkedHashMap<>(sessionConfiguration);
+        configuration.put("eventQueueCapacity", queueCapacity);
+        SessionMetadata metadata = new SessionMetadata(
+            sessionId,
+            now.toString(),
+            BuildInfo.buildVersion(),
+            BuildInfo.gitCommit(),
+            "none",
+            BuildInfo.minecraftVersion(),
+            BuildInfo.forgeVersion(),
+            complianceProfile,
+            testingContext,
+            configuration
+        );
+        Files.write(
+            metadataFile,
+            metadata.toJson().getBytes(StandardCharsets.UTF_8),
+            StandardOpenOption.CREATE_NEW,
+            StandardOpenOption.WRITE
+        );
     }
 
-    private void closeWriter() {
-        if (writer != null) {
-            try {
-                writer.close();
-            } catch (IOException e) {
-                LOGGER.warn("Failed to close writer", e);
+    private void writerLoop() {
+        writerState = WriterState.RUNNING;
+        try {
+            while (active.get() || !queue.isEmpty()) {
+                LogRecord first;
+                try {
+                    first = queue.poll(250L, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException ignored) {
+                    first = queue.poll();
+                }
+                if (first == null) {
+                    continue;
+                }
+                long startNanos = System.nanoTime();
+                int batchCount = writeRecord(first);
+                LogRecord next;
+                while (batchCount < 256 && (next = queue.poll()) != null) {
+                    batchCount += writeRecord(next);
+                }
+                writer.flush();
+                lastBatchDurationNanos = System.nanoTime() - startNanos;
             }
-            writer = null;
+        } catch (IOException e) {
+            fail("Background log writer failed", e);
+        } finally {
+            closeWriter();
+            if (writerState != WriterState.FAILED) {
+                writerState = WriterState.STOPPED;
+            }
+            writerThread = null;
         }
     }
 
-    public Optional<Path> getActiveSessionFile() {
-        return Optional.ofNullable(isActive() ? sessionFile : null);
+    private int writeRecord(LogRecord record) throws IOException {
+        writer.write(GSON.toJson(record));
+        writer.newLine();
+        writtenRecords.incrementAndGet();
+        return 1;
+    }
+
+    private void fail(String message, Exception exception) {
+        lastError = message + ": " + exception.getMessage();
+        writerState = WriterState.FAILED;
+        active.set(false);
+        LOGGER.error(message, exception);
+    }
+
+    private void closeWriter() {
+        BufferedWriter current = writer;
+        writer = null;
+        if (current == null) {
+            return;
+        }
+        try {
+            current.flush();
+            current.close();
+        } catch (IOException e) {
+            LOGGER.warn("Failed to close session writer", e);
+        }
     }
 }

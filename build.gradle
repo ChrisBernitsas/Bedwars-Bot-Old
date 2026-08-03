@@ -17,6 +17,33 @@ version = "0.1.0"
 group = "com.bedwarsbot"
 archivesBaseName = "bedwarsbot"
 
+def gitCommit = 'unknown'
+try {
+    def output = new ByteArrayOutputStream()
+    exec {
+        commandLine 'git', 'rev-parse', '--short=12', 'HEAD'
+        standardOutput = output
+        errorOutput = new ByteArrayOutputStream()
+        ignoreExitValue = true
+    }
+    def resolved = output.toString('UTF-8').trim()
+    if (!resolved.isEmpty()) {
+        gitCommit = resolved
+        def statusOutput = new ByteArrayOutputStream()
+        exec {
+            commandLine 'git', 'status', '--porcelain'
+            standardOutput = statusOutput
+            errorOutput = new ByteArrayOutputStream()
+            ignoreExitValue = true
+        }
+        if (!statusOutput.toString('UTF-8').trim().isEmpty()) {
+            gitCommit += '-dirty'
+        }
+    }
+} catch (Exception ignored) {
+    // Source archives and CI environments may not include Git metadata.
+}
+
 sourceCompatibility = targetCompatibility = "1.8"
 
 minecraft {
@@ -28,11 +55,13 @@ minecraft {
 
 dependencies {
     compile 'com.google.code.gson:gson:2.10.1'
+    testCompile 'junit:junit:4.13.2'
 }
 
 processResources {
     inputs.property "version", project.version
     inputs.property "mcversion", project.minecraft.version
+    inputs.property "gitcommit", gitCommit
 
     from(sourceSets.main.resources.srcDirs) {
         include 'mcmod.info'
@@ -42,6 +71,14 @@ processResources {
     }
 
     from(sourceSets.main.resources.srcDirs) {
-        exclude 'mcmod.info'
+        exclude 'mcmod.info', 'build-info.properties'
+    }
+
+    from(sourceSets.main.resources.srcDirs) {
+        include 'build-info.properties'
+
+        expand 'version': project.version,
+               'mcversion': project.minecraft.version,
+               'gitcommit': gitCommit
     }
 }

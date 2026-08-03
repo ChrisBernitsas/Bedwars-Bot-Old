@@ -3,12 +3,12 @@ Hypixel Bedwars Compliance Checklist
 
 Purpose
 -------
-Provide an authoritative reference for behavior limits the Bedwars bot must follow to remain indistinguishable from a legitimate player and aligned with Hypixel’s guidelines.
+Record conservative engineering constraints until the exact written Hypixel permission is stored and audited. This file is not the permission itself, and its example values are not approved deployment limits.
 
 General Principles
 ------------------
 - Only perform actions achievable through the standard Hypixel Bedwars client without packet manipulation or custom exploits.
-- Maintain human-like reaction times, turn speeds, and input cadences; never execute instantaneous or perfectly predictive movements.
+- Maintain only explicitly approved reaction times, turn speeds, and input cadences; never execute instantaneous or perfectly predictive movements.
 - Respect Hypixel’s fair play policies, including visibility rules, combat cooldowns, and resource collection limits.
 - Preserve full auditability: log every action and compliance flag for post-match review.
 
@@ -19,9 +19,9 @@ Movement
 - Follow legitimate bridging patterns (e.g., W-tap, shift bridging) with realistic block placement intervals.
 - Respond to knockback using recorded physics; no knockback cancellation.
 
-- Limit yaw/pitch spikes by ensuring large rotations are paired with actual mouse movement; hard-stop anything exceeding ~360° in a single tick (~7200°/s).
+- Route every future rotation through `ActionSafetyGate`; approved limits remain unresolved. The legacy `~360°` per-tick value was provisional and must not be enabled as a production limit.
 - Rotate using accumulated mouse deltas, not direct angle assignment.
-- Incorporate minimal reaction delay (e.g., 80–150 ms) between visual cue and rotation when tracking opponents.
+- Enforce the approved reaction-delay policy once it is supplied. The legacy `80–150 ms` example is unverified.
 
 Perception & Awareness
 ----------------------
@@ -32,7 +32,7 @@ Perception & Awareness
 Combat
 ------
 - Honor attack cooldown timing; enforce minimum hit intervals consistent with 1.8.9 click limits.
-- Restrict click rates to human-achievable ranges (e.g., ≤13 CPS) with natural jitter.
+- Restrict click rates to the approved range once supplied. The legacy `≤13 CPS` example is unverified.
 - Use standard hit registration via left-click; no automated block hitting or multi-hit macros.
 - Respect weapon reach, critical timing, and block placement delays during fights.
 
@@ -57,7 +57,15 @@ Telemetry & Enforcement
 -----------------------
 - Mark sessions invalid if compliance guards detect violations (e.g., rotation spikes, invis detection anomalies).
 - Store compliance flags alongside logs for Hypixel audit.
-- Include manual override hotkey to disable automation immediately if irregular behavior is detected.
+- Use the F8 manual override to disable automation, release synthetic inputs, and latch the stop until explicit reset.
+
+Current implementation status
+-----------------------------
+- Action execution is disabled by default.
+- Movement/hotbar frames are the only represented action types and pass through `ActionSafetyGate`.
+- Combat, attack/use, placement, and rotation automation are not implemented.
+- Passive block observation does not request chunks or modify packet flow.
+- Live autonomous testing remains blocked on the exact written permission and approved limits.
 
 Review & Updates
 ----------------

@@ -2,8 +2,8 @@ package com.bedwarsbot.auto;
 
 import com.bedwarsbot.config.ConfigManager;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.GuiConnecting;
 import net.minecraft.client.gui.GuiScreen;
+import net.minecraft.client.multiplayer.GuiConnecting;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 import net.minecraftforge.fml.common.gameevent.TickEvent;
@@ -40,4 +40,3 @@ public class AutoConnector {
         mc.displayGuiScreen(new GuiConnecting(prev, mc, data));
     }
 }
-

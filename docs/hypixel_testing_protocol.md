@@ -7,6 +7,7 @@ Ensure that all on-network tests respect Hypixel partnership requirements, prote
 
 Test Environment
 ----------------
+- Do not perform live autonomous testing until the exact written permission, perception rules, approved accounts/environments, and action limits are stored and audited.
 - Use Hypixel-approved developer accounts only; never log automated clients on personal or production player accounts without written consent.
 - Coordinate test windows with Hypixel contacts when running prolonged or high-intensity sessions.
 - Keep a vanilla Forge 1.8.9 client build with the Bedwars logging mod as the only custom addition.
@@ -46,7 +47,7 @@ Post-Test Review
 
 Security & Account Handling
 ---------------------------
-- Store Hypixel account credentials in an encrypted secret manager; never embed credentials in code or config files.
+- Authenticate normally through the official launcher. The bot must never request or store account passwords, session tokens, or launcher credentials.
 - Rotate passwords and session tokens periodically per Hypixel guidelines.
 - Disable automation and log out immediately if suspicious activity or unauthorized access is detected.
 
